@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>123 We Start</title>
+<link rel="icon" href="/logo-123.png">
+<script vite-ignore src="/configurazione.js"></script>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <img class="l123" src="/logo-123.png" alt="">
+    <div class="wordwrap">
+      <img class="lws" src="/logo-westart.png" alt="">
+      <button class="nomeScuola" id="scuolaBtn" type="button" title="Membri e account"></button>
+    </div>
+    <h1 class="sr">123 We Start</h1>
+    <div class="me" id="me"></div>
+  </div>
+</header>
+<div class="stripe" aria-hidden="true"><i style="background:var(--red)"></i><i style="background:var(--navy)"></i><i style="background:var(--lgreen)"></i><i style="background:var(--sky)"></i><i style="background:var(--sun)"></i><i style="background:var(--plum)"></i></div>
+
+<main>
+  <div id="notice"></div>
+  <section class="hero" id="hero">
+    <div class="tagline">Un nuovo modo di essere <b>social</b></div>
+    <h2>Fai rete!</h2>
+    <p>Proponi un'idea, trova chi ti aiuta, chiedi i materiali che servono. Quando un progetto è concluso, lo raccontiamo a tutta la Scuola.</p>
+    <div class="stats" id="stats"></div>
+  </section>
+
+  <!-- Schermate prima della bacheca: accesso, profilo, condizioni d'uso -->
+  <section class="hero gate" id="gate" hidden></section>
+
+  <div id="board" hidden>
+    <div class="note" id="solaLettura" role="status" hidden></div>
+    <button type="button" class="li dvBtn" id="dvBtn" aria-haspopup="dialog" hidden>👀 Da vedere<span class="badge" id="dvConta" hidden></span></button>
+    <button type="button" class="li dvBtn" id="altreBtn" hidden>🏫 Altre scuole<span class="badge" id="altreNonLetti" hidden></span><span class="badge" id="altreTolte" hidden></span></button>
+    <button type="button" class="li dvBtn" id="mieBtn" aria-haspopup="dialog" hidden>🤝 Le mie Adesioni<span class="badge" id="mieTolte" hidden></span></button>
+    <div class="sectionHead"><h3 id="secTitle"></h3><small id="secSub"></small></div>
+    <input class="search" id="search" type="search" placeholder="Cerca…" autocomplete="off">
+    <div class="grid" id="list"></div>
+  </div>
+</main>
+
+<footer class="piede"><a href="/privacy">Privacy</a> · <a href="/termini">Condizioni d'uso</a></footer>
+
+<nav id="nav" hidden>
+  <div class="inner">
+    <button class="tab" data-tab="proposta"><span class="dot" style="background:var(--yellow)">💡</span>Proposte</button>
+    <button class="tab" data-tab="esperto"><span class="dot" style="background:var(--orange)">🧑‍🔬</span>Esperti</button>
+    <button class="plus" id="addBtn" aria-label="Nuovo">+</button>
+    <button class="tab" data-tab="materiale"><span class="dot" style="background:var(--green)">🧰</span>Materiali</button>
+    <button class="tab" data-tab="concluso"><span class="dot" style="background:#fff">🏁</span>Conclusi</button>
+  </div>
+</nav>
+
+<div class="sheetBg" id="sheetBg">
+  <form class="sheet" id="form">
+    <h3>Cosa vuoi pubblicare?</h3>
+    <p class="sub">Bastano un titolo e due righe.</p>
+    <div class="kinds">
+      <button type="button" class="kind" data-kind="proposta" style="background:var(--yellow)"><i>💡</i>Un'idea o un club</button>
+      <button type="button" class="kind" data-kind="esperto" style="background:var(--orange)"><i>🧑‍🔬</i>Cerco un esperto</button>
+      <button type="button" class="kind" data-kind="materiale" style="background:var(--green)"><i>🧰</i>Mi serve materiale</button>
+    </div>
+    <label for="fTitle" id="lTitle">Titolo</label>
+    <input class="field" id="fTitle" maxlength="80" required>
+    <label for="fText">Racconta in breve</label>
+    <textarea class="field" id="fText" maxlength="600"></textarea>
+    <div id="fLqWrap" hidden>
+      <label for="fLuogo">📍 Luogo <span style="font-weight:400;color:var(--soft)">(facoltativo)</span></label>
+      <input class="field" id="fLuogo" maxlength="80" placeholder="Es. Biblioteca di quartiere">
+      <label for="fQuando">🗓 Quando <span style="font-weight:400;color:var(--soft)">(facoltativo)</span></label>
+      <input class="field" id="fQuando" maxlength="80" placeholder="Es. sabato 6 dicembre, ore 15 · ogni martedì 17–19">
+    </div>
+    <div id="fLinkWrap" hidden>
+      <label for="fLink">Per quale Proposta? <span style="font-weight:400;color:var(--soft)">(facoltativo)</span></label>
+      <select class="field" id="fLink"></select>
+    </div>
+    <div class="err" id="fErr"></div>
+    <div class="row">
+      <button type="button" class="btn ghost" id="cancel">Annulla</button>
+      <button type="submit" class="btn" id="submit">Pubblica</button>
+    </div>
+  </form>
+</div>
+
+<div class="sheetBg" id="doneBg">
+  <form class="sheet" id="doneForm">
+    <h3>🏁 Progetto concluso!</h3>
+    <p class="sub">Com'è andata? Due righe per chi verrà dopo.</p>
+    <textarea class="field" id="dText" maxlength="600" placeholder="Abbiamo…"></textarea>
+    <label for="dFoto">Foto <span style="font-weight:400;color:var(--soft)">(fino a 5, facoltative)</span></label>
+    <input class="fileIn" id="dFoto" type="file" accept="image/*" multiple>
+    <label for="dFoto" class="btn ghost filePick">📷 Scegli foto</label>
+    <p class="hint" id="dFotoHint"></p>
+    <div id="dConfermaBox" hidden>
+      <label class="check"><input type="checkbox" id="dConferma"> Le persone riconoscibili in queste foto sono maggiorenni e d'accordo</label>
+      <p class="hint">Niente minori riconoscibili. Chiedi sempre prima di fotografare qualcuno.</p>
+    </div>
+    <div class="err" id="dErr"></div>
+    <div class="row">
+      <button type="button" class="btn ghost" id="dCancel">Annulla</button>
+      <button type="submit" class="btn" id="dSubmit">Concludi</button>
+    </div>
+  </form>
+</div>
+
+<div class="sheetBg" id="detBg">
+  <div class="sheet" id="detSheet">
+    <h3 id="detTitle"></h3>
+    <form id="detForm">
+    <div class="det">
+      <div class="detRow"><label class="detK" for="detLuogoIn">📍 Luogo</label><span class="detV" id="detLuogo"></span><input class="detIn" id="detLuogoIn" maxlength="80" placeholder="Da definire" hidden></div>
+      <div class="detRow"><label class="detK" for="detQuandoIn">🗓 Quando</label><span class="detV" id="detQuando"></span><input class="detIn" id="detQuandoIn" maxlength="80" placeholder="Da definire" hidden></div>
+    </div>
+    <div class="err" id="detErr"></div>
+    <div class="row" id="detEditActions" hidden>
+      <button type="button" class="btn ghost" id="detCancel">Annulla</button>
+      <button type="submit" class="btn" id="detSave">Salva</button>
+    </div>
+    </form>
+    <div class="adesioniConv" id="detAdesioni" hidden></div>
+    <section class="conv" id="conv" aria-labelledby="convTitle">
+      <h4 id="convTitle">💬 Conversazione</h4>
+      <p class="note" id="convAvviso" hidden></p>
+      <div class="msgs" id="convList" aria-live="polite"></div>
+      <form class="copy" id="convForm">
+        <textarea class="field" id="convIn" rows="1" maxlength="2000" placeholder="Scrivi un Messaggio…" aria-label="Nuovo Messaggio"></textarea>
+        <button class="btn" id="convSend">Invia</button>
+      </form>
+      <p class="hint" id="convNota"></p>
+    </section>
+    <div class="row" id="detActions">
+      <button type="button" class="btn ghost" id="detClose">Chiudi</button>
+      <button type="button" class="btn" id="detEdit" hidden>Modifica</button>
+    </div>
+  </div>
+</div>
+
+<div class="sheetBg" id="adBg">
+  <div class="sheet" id="adSheet" role="dialog" aria-labelledby="adTitle" tabindex="-1">
+    <h3 id="adTitle"></h3>
+    <p class="sub" id="adSub"></p>
+    <div class="list" id="adList"></div>
+    <div class="row"><button type="button" class="btn" id="adClose">Chiudi</button></div>
+  </div>
+</div>
+
+<div class="sheetBg" id="condBg">
+  <div class="sheet" id="condSheet" role="dialog" aria-labelledby="condTitle" tabindex="-1"></div>
+</div>
+
+<div class="sheetBg" id="altBg">
+  <div class="sheet" id="altSheet" role="dialog" aria-labelledby="altTitle" tabindex="-1"></div>
+</div>
+
+<div class="sheetBg" id="mieBg">
+  <div class="sheet" id="mieSheet" role="dialog" aria-labelledby="mieTitle" tabindex="-1">
+    <h3 id="mieTitle">Le mie Adesioni</h3>
+    <p class="sub">A cosa hai aderito nelle altre Scuole.</p>
+    <div id="mieList"></div>
+    <div class="row"><button type="button" class="btn ghost" data-mie="chiudi">Chiudi</button></div>
+  </div>
+</div>
+
+<div class="sheetBg" id="ncBg">
+  <div class="sheet" id="ncSheet" role="dialog" aria-labelledby="ncTitle" tabindex="-1"></div>
+</div>
+
+<div class="sheetBg" id="dvBg">
+  <div class="sheet" id="dvSheet" role="dialog" aria-labelledby="dvTitle" tabindex="-1">
+    <h3 id="dvTitle">Da vedere</h3>
+    <p class="sub">Ciò che aspetta una risposta dei Referenti.</p>
+    <div id="dvList"></div>
+    <div class="row"><button type="button" class="btn ghost" data-dv="chiudi">Chiudi</button></div>
+  </div>
+</div>
+
+<div class="sheetBg" id="scuolaBg">
+  <div class="sheet" id="scuolaSheet"></div>
+</div>
+
+<div class="sheetBg" id="peBg">
+  <div class="sheet" id="peSheet" role="dialog" aria-labelledby="peTitle" tabindex="-1"></div>
+</div>
+
+<div class="sheetBg" id="pwBg">
+  <div class="sheet" id="pwSheet" role="dialog" aria-labelledby="pwTitle" tabindex="-1"></div>
+</div>
+
+<div class="sheetBg" id="caBg">
+  <div class="sheet" id="caSheet" role="dialog" aria-labelledby="caTitle" tabindex="-1">
+    <h3 id="caTitle">💬 Conversazione</h3>
+    <p class="sub" id="caSub"></p>
+    <p class="note" id="caAvviso" hidden></p>
+    <section class="conv">
+      <div class="msgs" id="caList" aria-live="polite"></div>
+      <form class="copy" id="caForm">
+        <textarea class="field" id="caIn" rows="1" maxlength="2000" placeholder="Scrivi un Messaggio…" aria-label="Nuovo Messaggio"></textarea>
+        <button class="btn" id="caSend">Invia</button>
+      </form>
+      <p class="hint" id="caNota" role="status"></p>
+    </section>
+    <div class="row"><button type="button" class="btn ghost" id="caClose">Chiudi</button></div>
+  </div>
+</div>
+
+<div class="sheetBg" id="sgBg">
+  <div class="sheet" id="sgSheet" role="dialog" aria-labelledby="sgTitle" tabindex="-1"></div>
+</div>
+
+<div class="toast" id="toast"></div>
+<script type="module" src="/src/main.ts"></script>
+</body>
+</html>

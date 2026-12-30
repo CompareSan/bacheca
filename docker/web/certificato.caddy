@@ -1,0 +1,7 @@
+# HTTPS=certificato: usa quello della Scuola, in docker/certificati/.
+import comune.caddy
+import interna
+{$INDIRIZZO} {
+	tls /certificati/certificato.pem /certificati/chiave.pem
+	import bacheca
+}

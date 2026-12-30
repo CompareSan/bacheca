@@ -1,0 +1,100 @@
+# Installa davvero la bacheca con windows/Installa-Bacheca.cmd, su un Windows Server con Hyper-V.
+# Non prova il riavvio, le domande scritte a mano e il collegamento alla rete di una scuola.
+name: Prova Windows
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: [windows/**, .github/workflows/prova-windows.yml]
+permissions:
+  contents: read
+concurrency:
+  group: prova-windows-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  immagini:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Costruisce una versione di prova
+        run: |
+          for t in web server pacchetto; do
+            nome=ghcr.io/comparesan/bacheca:0.0.1-$t
+            [[ $t != pacchetto ]] || nome=ghcr.io/comparesan/bacheca:latest
+            docker build -f docker/Dockerfile --target "$t" --build-arg VERSIONE=0.0.1 -t "$nome" .
+          done
+          docker save -o immagini.tar ghcr.io/comparesan/bacheca:0.0.1-web ghcr.io/comparesan/bacheca:0.0.1-server ghcr.io/comparesan/bacheca:latest
+      - uses: actions/upload-artifact@v4
+        with: { name: immagini, path: immagini.tar, retention-days: 1 }
+  installa:
+    needs: immagini
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run: { shell: powershell }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: immagini, path: prova }
+      - name: Una rete interna al posto di quella della scuola
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Format-List Caption, BuildNumber
+          Get-Service vmms
+          Get-PSDrive -PSProvider FileSystem
+          New-VMSwitch -Name prova -SwitchType Internal | Out-Null
+          New-NetIPAddress -IPAddress 192.168.77.1 -PrefixLength 24 -InterfaceAlias 'vEthernet (prova)' | Out-Null
+          New-NetNat -Name prova -InternalIPInterfaceAddressPrefix 192.168.77.0/24 | Out-Null
+          $disco = (Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Sort-Object FreeSpace -Descending)[0].DeviceID
+          "CARTELLA=$disco\Bacheca" | Add-Content $env:GITHUB_ENV
+          "BACHECA_SENZA_PAUSA=1" | Add-Content $env:GITHUB_ENV
+          New-Item -ItemType Directory "$disco\Bacheca\privato" | Out-Null
+          @{ ip = '192.168.77.50'; prefisso = 24; gateway = '192.168.77.1'; dns = @('8.8.8.8', '1.1.1.1') } | ConvertTo-Json | Set-Content -Encoding UTF8 "$disco\Bacheca\privato\impostazioni.json"
+          [IO.File]::WriteAllText("$pwd\prova\risposte", "Liceo di Prova`nhttp://localhost`npreside@prova.invalid`n")
+      - name: Installa
+        run: |
+          cmd /c "windows\Installa-Bacheca.cmd -Cartella $env:CARTELLA -Commutatore prova -ImmaginiDocker $pwd\prova\immagini.tar -Risposte $pwd\prova\risposte"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Risponde da Windows, e i backup arrivano qui
+        run: |
+          curl.exe -fsS --max-time 20 -H 'Host: localhost' http://192.168.77.50/ | Select-String '<title>'
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          foreach ($i in 1..30) { if (Get-ChildItem "$env:CARTELLA\backup" -Filter *.tar.gpg) { break }; Start-Sleep 5 }
+          if (-not (Get-ChildItem "$env:CARTELLA\backup" -Filter *.tar.gpg)) { Get-ScheduledTaskInfo 'Bacheca - copia dei backup'; throw 'Nessun backup copiato' }
+          Get-ChildItem "$env:CARTELLA\backup"
+          icacls $env:CARTELLA; icacls "$env:CARTELLA\privato"; icacls "$env:CARTELLA\privato\chiave"
+      - name: I comandi lasciati nella cartella, e un secondo avvio con i certificati
+        run: |
+          cmd /c "$env:CARTELLA\Controlla.cmd < nul" | Tee-Object -Variable uscita
+          if (-not ($uscita -match 'Tutto a posto')) { throw 'Controlla.cmd non funziona' }
+          Set-Content "$env:CARTELLA\certificati\certificato.pem" prova
+          Set-Content "$env:CARTELLA\certificati\chiave.pem" prova
+          cmd /c "$env:CARTELLA\Installa-Bacheca.cmd -Commutatore prova"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          ssh.exe -i "$env:CARTELLA\privato\chiave" -o "UserKnownHostsFile=$env:CARTELLA\privato\known_hosts" bacheca@192.168.77.50 'ls -l /opt/bacheca/docker/certificati; df -h /; free -m; systemctl is-enabled unattended-upgrades'
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: La macchina virtuale riparte da sola con la bacheca accesa
+        run: |
+          Restart-VM -Name Bacheca -Force
+          foreach ($i in 1..60) {
+            Start-Sleep 5
+            curl.exe -fsS -o NUL --max-time 5 -H 'Host: localhost' http://192.168.77.50/configurazione.js
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+          }
+          throw 'Dopo il riavvio la bacheca non risponde'
+      - name: Persa la macchina virtuale, si riparte dal backup rimasto su Windows
+        run: |
+          $chiave = "$env:CARTELLA\privato\chiave"
+          $passphrase = ssh.exe -i $chiave -o "UserKnownHostsFile=$env:CARTELLA\privato\known_hosts" bacheca@192.168.77.50 'sed -n s/^BACKUP_PASSPHRASE=//p /opt/bacheca/.env'
+          Stop-VM -Name Bacheca -TurnOff -Force
+          Remove-VM -Name Bacheca -Force
+          [IO.File]::WriteAllText("$pwd\prova\risposte", "$passphrase`nRIPRISTINA`n")
+          cmd /c "$env:CARTELLA\Installa-Bacheca.cmd -Commutatore prova -ImmaginiDocker $pwd\prova\immagini.tar -Ripristina -Risposte $pwd\prova\risposte" | Tee-Object -Variable uscita
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not ($uscita -match 'Ripristinato:') -or -not ($uscita -match 'Scuola: Liceo di Prova')) { throw 'La bacheca non è tornata dal backup' }
+          if (-not (Get-ChildItem "$env:CARTELLA\privato\bacheca-vecchio-*.vhdx")) { throw 'Il disco di prima è sparito' }
+      - name: Se qualcosa non va
+        if: failure()
+        run: |
+          Get-VM | Format-List Name, State, Status, Uptime, Heartbeat, Notes
+          icacls "$env:CARTELLA\privato\chiave"
+          Get-Content "$env:CARTELLA\privato\copia-backup.log" -ErrorAction SilentlyContinue

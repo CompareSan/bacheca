@@ -1,0 +1,276 @@
+# La bacheca di una Scuola, tutta su un server della Scuola (ADR 0005).
+# Si installa e si gestisce con ./bacheca: istruzioni in docs/runbook.md. I valori stanno in .env.
+name: ${COMPOSE_PROJECT_NAME:-bacheca}
+
+x-comune: &comune
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: "5" }
+
+services:
+  # L'unico servizio raggiungibile da fuori: il sito e, sotto lo stesso indirizzo, le API.
+  web:
+    <<: *comune
+    # In una versione pubblicata, al posto di `locale` c'è il suo numero e l'immagine si scarica già pronta.
+    image: ghcr.io/comparesan/bacheca:locale-web
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: web
+    command: caddy run --config /etc/caddy/${HTTPS:-automatico}.caddy --adapter caddyfile
+    environment:
+      INDIRIZZO: ${INDIRIZZO:?Manca .env, esegui ./bacheca installa}
+      VITE_SUPABASE_ANON_KEY: ${VITE_SUPABASE_ANON_KEY:?}
+    ports:
+      - ${PORTA_HTTP:-80}:80
+      - ${PORTA_HTTPS:-443}:443
+    volumes:
+      - ./docker/certificati:/certificati:ro
+      - caddy:/data
+    healthcheck:
+      test: [CMD, wget, -q, --spider, "http://127.0.0.1:8080/"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    depends_on:
+      prepara: { condition: service_completed_successfully }
+
+  # Il codice nostro che parla con le altre Scuole.
+  server:
+    <<: *comune
+    image: ghcr.io/comparesan/bacheca:locale-server
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: server
+    environment:
+      SUPABASE_URL: http://web:8080
+      SUPABASE_SERVICE_ROLE_KEY: ${SERVICE_ROLE_KEY:?}
+      LAVORI_SEGRETO: ${LAVORI_SEGRETO:?}
+      FEDERAZIONE_ELENCO_URL: ${FEDERAZIONE_ELENCO_URL:-}
+      FEDERAZIONE_CHIAVE_ASSOCIAZIONE: ${FEDERAZIONE_CHIAVE_ASSOCIAZIONE:-}
+      FEDERAZIONE_ID_SCUOLA: ${FEDERAZIONE_ID_SCUOLA:-}
+      FEDERAZIONE_CHIAVE_PRIVATA: ${FEDERAZIONE_CHIAVE_PRIVATA:-}
+    healthcheck:
+      test: [CMD, wget, -q, --spider, "http://127.0.0.1:3000/salute"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    depends_on:
+      prepara: { condition: service_completed_successfully }
+
+  # A ogni avvio: migration mancanti, segreti dei lavori pianificati, nome della Scuola. Poi si ferma.
+  prepara:
+    image: supabase/postgres:17.6.1.136
+    restart: "no"
+    entrypoint: [bash, /prepara.sh]
+    environment:
+      PGHOST: db
+      PGUSER: postgres
+      PGDATABASE: postgres
+      PGPASSWORD: ${POSTGRES_PASSWORD:?}
+      SCUOLA_NOME: ${SCUOLA_NOME:-}
+      LAVORI_SEGRETO: ${LAVORI_SEGRETO:?}
+      FEDERAZIONE_ELENCO_URL: ${FEDERAZIONE_ELENCO_URL:-}
+    volumes:
+      - ./docker/db/prepara.sh:/prepara.sh:ro
+      - ./supabase/migrations:/migrations:ro
+    depends_on:
+      # Le tabelle di accesso e foto le creano i loro servizi, e le migration le usano.
+      db: { condition: service_healthy }
+      auth: { condition: service_healthy }
+      storage: { condition: service_healthy }
+
+  db:
+    <<: *comune
+    image: supabase/postgres:17.6.1.136
+    command: postgres -c config_file=/etc/postgresql/postgresql.conf -c hba_file=/etc/bacheca/pg_hba.conf -c log_min_messages=fatal
+    environment:
+      POSTGRES_HOST: /var/run/postgresql
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?}
+    volumes:
+      - db:/var/lib/postgresql/data
+      - db-chiavi:/etc/postgresql-custom
+      - ./docker/db/pg_hba.conf:/etc/bacheca/pg_hba.conf:ro
+      - ./docker/db/password.sql:/docker-entrypoint-initdb.d/init-scripts/99-password.sql:ro
+      - ./docker/db/realtime.sql:/docker-entrypoint-initdb.d/migrations/99-realtime.sql:ro
+      - ./docker/db/privilegi.sql:/docker-entrypoint-initdb.d/migrations/99-privilegi.sql:ro
+    healthcheck:
+      # -h: durante la prima preparazione Postgres ascolta solo sul socket, e non è ancora pronto.
+      test: [CMD, pg_isready, -U, postgres, -h, localhost]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    stop_grace_period: 1m
+
+  # Accesso con email e password. Gli account li crea la Scuola (aggiungi_persone), nessuno si iscrive da solo.
+  auth:
+    <<: *comune
+    image: supabase/gotrue:v2.200.0
+    environment:
+      GOTRUE_API_HOST: 0.0.0.0
+      GOTRUE_API_PORT: 9999
+      API_EXTERNAL_URL: ${INDIRIZZO:?}/auth/v1
+      GOTRUE_DB_DRIVER: postgres
+      GOTRUE_DB_DATABASE_URL: postgres://supabase_auth_admin:${POSTGRES_PASSWORD:?}@db:5432/postgres
+      GOTRUE_DB_MAX_POOL_SIZE: 10
+      GOTRUE_DB_MAX_IDLE_POOL_SIZE: 10
+      GOTRUE_DB_CONN_MAX_IDLE_TIME: 1s
+      GOTRUE_SITE_URL: ${INDIRIZZO:?}
+      GOTRUE_DISABLE_SIGNUP: "true"
+      GOTRUE_JWT_SECRET: ${JWT_SECRET:?}
+      GOTRUE_JWT_ISSUER: ${INDIRIZZO:?}/auth/v1
+      GOTRUE_JWT_ADMIN_ROLES: service_role
+      GOTRUE_JWT_AUD: authenticated
+      GOTRUE_JWT_DEFAULT_GROUP_NAME: authenticated
+      GOTRUE_JWT_EXP: 3600
+      GOTRUE_EXTERNAL_EMAIL_ENABLED: "true"
+      GOTRUE_EXTERNAL_PHONE_ENABLED: "false"
+      GOTRUE_EXTERNAL_ANONYMOUS_USERS_ENABLED: "false"
+      # Conta i tentativi sbagliati di ogni account.
+      GOTRUE_HOOK_PASSWORD_VERIFICATION_ATTEMPT_ENABLED: "true"
+      GOTRUE_HOOK_PASSWORD_VERIFICATION_ATTEMPT_URI: pg-functions://postgres/public/verifica_password
+    healthcheck:
+      test: [CMD, wget, -q, --spider, "http://localhost:9999/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    depends_on:
+      db: { condition: service_healthy }
+
+  # Le tabelle e le funzioni del database, con i permessi (RLS) di chi chiama.
+  rest:
+    <<: *comune
+    image: postgrest/postgrest:v14.18
+    environment:
+      PGRST_DB_URI: postgres://authenticator:${POSTGRES_PASSWORD:?}@db:5432/postgres
+      PGRST_DB_SCHEMAS: public
+      PGRST_DB_MAX_ROWS: 1000
+      PGRST_DB_ANON_ROLE: anon
+      PGRST_JWT_SECRET: ${JWT_SECRET:?}
+      PGRST_OPENAPI_MODE: disabled
+      PGRST_ADMIN_SERVER_PORT: 3001
+      PGRST_ADMIN_SERVER_HOST: localhost
+    healthcheck:
+      test: [CMD, postgrest, --ready]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    depends_on:
+      prepara: { condition: service_completed_successfully }
+
+  # Aggiornamenti immediati della Bacheca e delle Conversazioni.
+  realtime:
+    <<: *comune
+    image: supabase/realtime:v2.190.20
+    environment:
+      PORT: 4000
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_USER: supabase_admin
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?}
+      DB_NAME: postgres
+      DB_AFTER_CONNECT_QUERY: SET search_path TO _realtime
+      DB_ENC_KEY: ${REALTIME_ENC_KEY:?}
+      API_JWT_SECRET: ${JWT_SECRET:?}
+      METRICS_JWT_SECRET: ${JWT_SECRET:?}
+      SECRET_KEY_BASE: ${SECRET_KEY_BASE:?}
+      RELEASE_COOKIE: ${REALTIME_COOKIE:?}
+      ERL_AFLAGS: -proto_dist inet_tcp
+      GEN_RPC_SOCKET_IP: 127.0.0.1
+      CLUSTER_STRATEGIES: ""
+      RLIMIT_NOFILE: "10000"
+      APP_NAME: realtime
+      SEED_SELF_HOST: "true"
+      RUN_JANITOR: "true"
+      DISABLE_HEALTHCHECK_LOGGING: "true"
+    healthcheck:
+      test: [CMD-SHELL, 'curl -sSfL --head -o /dev/null -H "Authorization: Bearer ${VITE_SUPABASE_ANON_KEY:?}" http://localhost:4000/api/tenants/realtime-dev/health']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    depends_on:
+      prepara: { condition: service_completed_successfully }
+
+  # Le foto dei Racconti, in un volume di questo server.
+  storage:
+    <<: *comune
+    image: supabase/storage-api:v1.112.8
+    environment:
+      ANON_KEY: ${VITE_SUPABASE_ANON_KEY:?}
+      SERVICE_KEY: ${SERVICE_ROLE_KEY:?}
+      AUTH_JWT_SECRET: ${JWT_SECRET:?}
+      DATABASE_URL: postgres://supabase_storage_admin:${POSTGRES_PASSWORD:?}@db:5432/postgres
+      STORAGE_PUBLIC_URL: ${INDIRIZZO:?}
+      REQUEST_ALLOW_X_FORWARDED_PATH: "true"
+      FILE_SIZE_LIMIT: 2097152
+      STORAGE_BACKEND: file
+      FILE_STORAGE_BACKEND_PATH: /var/lib/storage
+      GLOBAL_S3_BUCKET: bacheca
+      TENANT_ID: bacheca
+      REGION: locale
+      ENABLE_IMAGE_TRANSFORMATION: "false"
+    volumes:
+      - foto:/var/lib/storage
+    healthcheck:
+      test: [CMD, wget, -q, --spider, "http://127.0.0.1:5000/status"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    depends_on:
+      db: { condition: service_healthy }
+
+  # Una copia cifrata al giorno di database, foto e configurazione, in CARTELLA_BACKUP.
+  backup: &backup
+    <<: *comune
+    image: postgres:17.12-bookworm
+    init: true
+    entrypoint: [bash, /backup.sh]
+    command: [ogni-giorno]
+    # Cambia a ogni versione, così il servizio riparte e usa il backup.sh nuovo.
+    labels: { bacheca.versione: locale }
+    environment:
+      PGHOST: db
+      PGUSER: supabase_admin
+      PGPASSWORD: ${POSTGRES_PASSWORD:?}
+      BACKUP_PASSPHRASE: ${BACKUP_PASSPHRASE:?}
+      GIORNI_BACKUP: ${GIORNI_BACKUP:-30}
+    volumes:
+      - ./docker/backup/backup.sh:/backup.sh:ro
+      # La cartella e non il file: chi modifica .env di solito lo sostituisce, e qui resterebbe quello vecchio.
+      - .:/configurazione:ro
+      - foto:/foto:ro
+      - db-chiavi:/db-chiavi:ro
+      - ${CARTELLA_BACKUP:-./backup}:/backup
+    healthcheck:
+      test: [CMD, bash, /backup.sh, recente]
+      interval: 1m
+      timeout: 10s
+      start_period: 5m
+    depends_on:
+      prepara: { condition: service_completed_successfully }
+
+  # Lo usa solo ./bacheca ripristina: parte con tutto il resto fermo e riscrive i volumi.
+  ripristino:
+    <<: *backup
+    profiles: [ripristino]
+    restart: "no"
+    command: [ripristina]
+    healthcheck: { disable: true }
+    volumes:
+      - ./docker/backup/backup.sh:/backup.sh:ro
+      - db:/db
+      - foto:/foto
+      - db-chiavi:/db-chiavi
+    depends_on: !reset {}
+
+volumes:
+  db:
+  db-chiavi: # la chiave con cui Vault cifra i segreti dentro il database
+  foto:
+  caddy:

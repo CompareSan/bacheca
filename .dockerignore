@@ -1,0 +1,24 @@
+# Solo ciò che serve alle immagini: mai .env, backup o certificati.
+*
+!package.json
+!package-lock.json
+!index.html
+!vite.config.ts
+!tsconfig.json
+!public
+!docs/legal
+!src
+!server
+!scripts/federazione
+!supabase/functions
+!docker/web
+!docker/db
+!docker/backup
+!docker/certificati/.gitignore
+!docker/pacchetto.sh
+!supabase/migrations
+!docs/runbook.md
+!bacheca
+!LICENSE
+!compose.yml
+!.env.example

@@ -1,0 +1,93 @@
+# Il sito e le API sotto lo stesso indirizzo. Si apre solo ciò che la bacheca usa.
+# Va importato dentro `route`: i blocchi valgono nell'ordine in cui sono scritti, prima ciò che resta chiuso.
+(api) {
+	request_body {
+		max_size 3MB
+	}
+
+	# Servono solo dall'interno, o non servono.
+	@chiuse path /storage/v1/s3* /realtime/v1/api*
+	handle @chiuse {
+		respond 404
+	}
+
+	# Dell'accesso si aprono solo entrare, uscire e sapere chi si è. Iscriversi, cambiare email o password e
+	# amministrare gli account non passano da qui: li decidono le regole nel database.
+	@accesso path /auth/v1/token /auth/v1/logout /auth/v1/health
+	handle @accesso {
+		uri strip_prefix /auth/v1
+		reverse_proxy auth:9999
+	}
+	@chi_sono {
+		method GET
+		path /auth/v1/user
+	}
+	handle @chi_sono {
+		uri strip_prefix /auth/v1
+		reverse_proxy auth:9999
+	}
+	handle /auth/v1/* {
+		respond 404
+	}
+	handle_path /rest/v1/* {
+		reverse_proxy rest:3000
+	}
+	handle_path /storage/v1/* {
+		reverse_proxy storage:5000 {
+			header_up X-Forwarded-Prefix /storage/v1
+		}
+	}
+	# Realtime riconosce la bacheca dal nome dell'host.
+	handle_path /realtime/v1/* {
+		rewrite * /socket{uri}
+		reverse_proxy realtime:4000 {
+			header_up Host realtime-dev.supabase-realtime
+		}
+	}
+	# `lavori` manca di proposito: lo chiama solo il database, senza passare da qui.
+	@funzioni path /functions/v1/utente /functions/v1/scuole
+	handle @funzioni {
+		reverse_proxy server:3000
+	}
+	handle /functions/v1/* {
+		respond 404
+	}
+}
+
+(bacheca) {
+	encode zstd gzip
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+	route {
+		import api
+		# Ciò che cambia da una Scuola all'altra. Non è nel sito, così la stessa immagine va bene per tutte.
+		handle /configurazione.js {
+			header Content-Type "text/javascript; charset=utf-8"
+			header Cache-Control no-cache
+			respond `globalThis.CHIAVE_PUBBLICA = "{$VITE_SUPABASE_ANON_KEY}";`
+		}
+		handle {
+			root * /sito
+			@fissi path /assets/*
+			header @fissi Cache-Control "public, max-age=31536000, immutable"
+			@altri not path /assets/*
+			header @altri Cache-Control no-cache
+			try_files {path} {path}.html /index.html
+			file_server
+		}
+	}
+}
+
+# Per gli altri servizi: questa porta non esce dalla rete interna di Docker.
+(interna) {
+	http://:8080 {
+		route {
+			import api
+			respond 200
+		}
+	}
+}

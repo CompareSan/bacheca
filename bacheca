@@ -1,0 +1,349 @@
+#!/usr/bin/env bash
+# Installa e gestisce la bacheca di una Scuola su questo server. Istruzioni: docs/runbook.md.
+#
+#   ./bacheca installa             prima installazione: fa qualche domanda e avvia tutto
+#   ./bacheca avvia                avvia, o applica le modifiche fatte a .env
+#   ./bacheca ferma                ferma tutto; i dati restano
+#   ./bacheca controlla            dice cosa funziona e cosa no
+#   ./bacheca aggiorna [versione]  backup, ultima versione pubblicata (o quella indicata), riavvio
+#   ./bacheca torna                torna alla versione che c'era prima dell'ultimo aggiornamento
+#   ./bacheca backup               fa subito un backup
+#   ./bacheca ripristina <file>    rimette database, foto e configurazione da un backup
+#   ./bacheca referente <email>    nomina un Referente, e gli crea l'account se non ce l'ha
+#   ./bacheca password <email>     dà una password provvisoria nuova, anche a un Referente
+#   ./bacheca sql                  apre il database (o esegue ciò che arriva dall'input)
+#   ./bacheca chiavi-federazione   crea le chiavi della Scuola per la Federazione
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+
+errore() { printf '✗ %s\n' "$*" >&2; exit 1; }
+uso() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit "${1:-0}"; }
+valore() { sed -n "s/^$1=//p" .env | tail -n1 | sed 's/^"\(.*\)"$/\1/'; }
+installata() { [[ -f .env ]] || errore "Qui non c'è ancora una bacheca: esegui ./bacheca installa"; }
+docker_pronto() {
+  command -v docker >/dev/null || errore "Manca Docker: https://docs.docker.com/engine/install/"
+  docker info >/dev/null 2>&1 || errore "Docker non risponde. È avviato? Il tuo utente può usarlo? (prova con sudo)"
+  docker compose version >/dev/null 2>&1 || errore "Manca Docker Compose: https://docs.docker.com/compose/install/"
+}
+# Una versione pubblicata porta con sé .versione e usa immagini già pronte. Senza, questa è una copia del
+# codice con git, per chi sviluppa: le immagini si costruiscono qui.
+pubblicata() { [[ -f .versione ]]; }
+di_versione() { sed -n "s/^$1=//p" .versione; }
+versione() { if pubblicata; then di_versione VERSIONE; else git describe --tags --always --dirty 2>/dev/null || echo sconosciuta; fi; }
+db() { docker compose exec -T -e PGOPTIONS="-c client_min_messages=warning" db psql -X -U postgres -h 127.0.0.1 -v ON_ERROR_STOP=1 "$@"; }
+
+scrivi() { # scrivi NOME VALORE
+  local nuovo
+  nuovo=$(NOME="$1" VALORE="$2" awk '
+    index($0, ENVIRON["NOME"] "=") == 1 { if (!fatto) print ENVIRON["NOME"] "=" ENVIRON["VALORE"]; fatto = 1; next }
+    { print }
+    END { if (!fatto) print ENVIRON["NOME"] "=" ENVIRON["VALORE"] }' .env)
+  printf '%s\n' "$nuovo" > .env
+}
+
+base64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+jwt() { # jwt <ruolo> <segreto>
+  local ora testo
+  ora=$(date +%s)
+  testo="$(printf '{"alg":"HS256","typ":"JWT"}' | base64url).$(printf '{"role":"%s","iss":"bacheca","iat":%d,"exp":%d}' \
+    "$1" "$ora" $((ora + 20 * 365 * 86400)) | base64url)"
+  # Il segreto passa dall'ambiente e non dagli argomenti, che ogni utente del server può leggere.
+  printf '%s.%s' "$testo" "$(SEGRETO="$2" TESTO="$testo" perl -MDigest::SHA=hmac_sha256_base64 \
+    -e '$_ = hmac_sha256_base64($ENV{TESTO}, $ENV{SEGRETO}); tr{+/}{-_}; print')"
+}
+
+chiedi() { # chiedi <variabile> <domanda> <espressione che la risposta deve rispettare> <cosa dire se è sbagliata> [predefinito]
+  local risposta
+  while true; do
+    read -rp "$2${5:+ [$5]}: " risposta || errore "Installazione interrotta: non è stato creato niente."
+    risposta=${risposta:-${5:-}}
+    if [[ "$risposta" =~ $3 ]]; then printf -v "$1" '%s' "$risposta"; return; fi
+    echo "  $4"
+  done
+}
+
+installa() {
+  docker_pronto
+  for c in openssl perl awk; do command -v "$c" >/dev/null || errore "Manca il comando $c"; done
+  perl -MDigest::SHA -e 1 2>/dev/null || errore "Manca il modulo Digest::SHA di perl: installa il pacchetto perl completo"
+  [[ ! -e .env ]] || errore "C'è già una configurazione in .env. Per applicare una modifica: ./bacheca avvia"
+  local progetto=${COMPOSE_PROJECT_NAME:-bacheca}
+  if docker volume inspect "${progetto}_db" >/dev/null 2>&1; then
+    errore "Manca .env, ma su questo server c'è già il database di una bacheca (volume ${progetto}_db). Non lo tocco: rimetti il suo .env, oppure usa ./bacheca ripristina con un backup."
+  fi
+
+  local nome indirizzo https referente cartella
+  echo "Servono: il nome della Scuola, l'indirizzo della bacheca e l'email del primo Referente."
+  echo "Con Ctrl+C si esce senza aver cambiato niente."
+  echo
+  chiedi nome "Nome della Scuola" '^[^]["\\$`]{1,60}$' "Da 1 a 60 caratteri, senza virgolette doppie, \$, \\, parentesi quadre o apici inversi."
+  chiedi indirizzo "Indirizzo della bacheca" '^(https://[a-z0-9.-]+(:[0-9]+)?|http://localhost(:[0-9]+)?)$' "Scrivilo come https://bacheca.liceovolta.it, senza altro dopo."
+  if [[ "$indirizzo" == http://* ]]; then
+    https=automatico
+  else
+    echo "Certificato HTTPS:"
+    echo "  automatico   lo ottiene la bacheca; il server deve essere raggiungibile da Internet sulle porte 80 e 443"
+    echo "  certificato  lo dà la Scuola: docker/certificati/certificato.pem e chiave.pem"
+    echo "  proxy        la Scuola ha già un proxy che riceve HTTPS e inoltra qui"
+    chiedi https "Quale" '^(automatico|certificato|proxy)$' "Scrivi automatico, certificato o proxy." automatico
+  fi
+  if [[ "$https" == certificato && ! ( -f docker/certificati/certificato.pem && -f docker/certificati/chiave.pem ) ]]; then
+    errore "Metti prima certificato.pem e chiave.pem in docker/certificati/, poi riprova."
+  fi
+  chiedi referente "Email del primo Referente, indicato dal dirigente (vuoto = dopo)" '^([^[:space:]@]+@[^[:space:]@]+)?$' "Non è un'email."
+  # L'installatore Windows la decide lui: i backup li copia da lì.
+  if [[ -n "${CARTELLA_BACKUP:-}" ]]; then cartella=$CARTELLA_BACKUP
+  else chiedi cartella "Cartella dei backup, meglio se su un altro disco" '^[^]["\\$`:]+$' "Scrivi il percorso di una cartella." ./backup; fi
+  [[ "$cartella" == /* || "$cartella" == ./* ]] || cartella="./$cartella"
+  mkdir -p "$cartella"
+
+  local jwt_segreto; jwt_segreto=$(openssl rand -hex 32)
+  umask 077
+  cp .env.example .env
+  chmod 600 .env
+  scrivi COMPOSE_PROJECT_NAME "$progetto"
+  scrivi SCUOLA_NOME "\"$nome\""
+  scrivi INDIRIZZO "$indirizzo"
+  scrivi HTTPS "$https"
+  scrivi PORTA_HTTP "${PORTA_HTTP:-80}"
+  scrivi PORTA_HTTPS "${PORTA_HTTPS:-443}"
+  scrivi CARTELLA_BACKUP "\"$cartella\""
+  scrivi BACKUP_PASSPHRASE "$(openssl rand -hex 24)"
+  scrivi POSTGRES_PASSWORD "$(openssl rand -hex 24)"
+  scrivi JWT_SECRET "$jwt_segreto"
+  scrivi VITE_SUPABASE_ANON_KEY "$(jwt anon "$jwt_segreto")"
+  scrivi SERVICE_ROLE_KEY "$(jwt service_role "$jwt_segreto")"
+  scrivi SECRET_KEY_BASE "$(openssl rand -hex 48)"
+  scrivi REALTIME_ENC_KEY "$(openssl rand -hex 8)"
+  scrivi REALTIME_COOKIE "$(openssl rand -hex 28)"
+  scrivi LAVORI_SEGRETO "$(openssl rand -hex 32)"
+  echo
+  echo "Configurazione salvata in .env. Avvio: la prima volta ci vogliono alcuni minuti."
+  accendi
+  if [[ -n "$referente" ]]; then
+    echo; referente "$referente"
+    # Il primo backup è partito con i servizi, prima della nomina: ripristinandolo mancherebbe il Referente.
+    docker compose exec -T backup bash /backup.sh adesso || echo "Backup non riuscito: rifallo con ./bacheca backup" >&2
+  fi
+  echo
+  echo "ORA: copia BACKUP_PASSPHRASE dal file .env nel gestore delle password della Scuola."
+  echo "Senza, se il server si rompe i backup non si possono aprire."
+  echo
+  controlla
+}
+
+accendi() {
+  local immagini=--build
+  if pubblicata; then immagini=--no-build; fi
+  if ! docker compose up -d "$immagini" --wait --remove-orphans; then
+    if [[ -f .versione-precedente ]]; then
+      echo "Se è successo aggiornando, ./bacheca torna rimette la versione $(<.versione-precedente)." >&2
+    fi
+    errore "Qualcosa non è partito. Guarda: docker compose ps -a, poi docker compose logs <servizio>"
+  fi
+  if pubblicata; then togli_immagini_vecchie; fi
+}
+
+togli_immagini_vecchie() { # restano quelle di adesso e della versione precedente
+  local pacchetto etichetta tieni
+  pacchetto=$(di_versione PACCHETTO)
+  tieni=" latest $(versione) $(cat .versione-precedente 2>/dev/null || true) "
+  while read -r etichetta; do
+    case "$etichetta" in *-web) ;; *-server) ;; *) continue ;; esac
+    [[ "$tieni" == *" ${etichetta%-*} "* ]] || docker image rm "$pacchetto:$etichetta" >/dev/null 2>&1 || true
+  done < <(docker image ls --format '{{.Tag}}' "$pacchetto")
+}
+
+metti_versione() { # metti_versione <versione>: sostituisce i file di questa cartella, non i dati
+  docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/bacheca" "$(di_versione PACCHETTO):$1" \
+    || errore "Non riesco a mettere i file della versione $1. Riprova lo stesso comando, se serve con sudo."
+}
+
+aggiorna() {
+  local adesso nuova pacchetto parte
+  adesso=$(versione)
+  if ! pubblicata; then
+    [[ $# -eq 0 ]] || errore "Questa è una copia del codice con git: la versione si sceglie con git checkout."
+    [[ -z "$(git status --porcelain --untracked-files=no)" ]] || errore "Ci sono modifiche al codice su questo server: git status"
+    docker compose exec -T backup bash /backup.sh adesso || errore "Backup non riuscito: non aggiorno."
+    echo "Versione di adesso: $(git rev-parse --short HEAD). Per tornarci: git reset --hard, poi ./bacheca avvia."
+    git pull --ff-only || errore "Non riesco a scaricare la versione nuova. La bacheca è rimasta com'era."
+    # Da qui lavora lo script della versione nuova.
+    exec ./bacheca avvia
+  fi
+
+  pacchetto=$(di_versione PACCHETTO)
+  nuova=${1:-latest}
+  docker pull -q "$pacchetto:$nuova" >/dev/null || errore "Non riesco a scaricare la versione nuova. La bacheca è rimasta com'era."
+  nuova=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$pacchetto:$nuova")
+  [[ "$nuova" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || errore "Il pacchetto scaricato non è una versione della bacheca."
+  if [[ "$nuova" == "$adesso" ]]; then
+    echo "Hai già questa versione: $adesso."
+    exec ./bacheca avvia
+  fi
+  echo "Versione di adesso: $adesso. Versione nuova: $nuova."
+  # Si scarica tutto prima di toccare qualcosa.
+  docker pull -q "$pacchetto:$nuova" >/dev/null || errore "Non riesco a scaricare la versione $nuova. La bacheca è rimasta com'era."
+  for parte in web server; do
+    docker pull -q "$pacchetto:$nuova-$parte" >/dev/null || errore "Non riesco a scaricare la versione $nuova. La bacheca è rimasta com'era."
+  done
+  docker compose exec -T backup bash /backup.sh adesso \
+    || errore "Backup non riuscito: non aggiorno. Se la bacheca è ferma, prima falla ripartire: ./bacheca avvia, oppure ./bacheca torna."
+  echo "$adesso" > .versione-precedente
+  metti_versione "$nuova"
+  # Da qui lavora lo script della versione nuova.
+  exec ./bacheca avvia
+}
+
+torna() {
+  pubblicata || errore "Questa è una copia del codice con git: si torna indietro con git."
+  [[ -f .versione-precedente ]] || errore "Non so qual era la versione precedente."
+  local prima; prima=$(<.versione-precedente)
+  echo "Da $(versione) torno a $prima. I dati restano."
+  metti_versione "$prima"
+  rm .versione-precedente
+  exec ./bacheca avvia
+}
+
+referente() {
+  local email=$1
+  [[ "$email" =~ ^[^[:space:]@]+@[^[:space:]@]+$ ]] || errore "Non è un'email: $email"
+  db -At -v email="$email" <<<"select nomina_referente_da_email(:'email');"
+}
+
+password() {
+  local nuova
+  nuova=$(db -At -v email="$1" <<<"select nuova_password_da_email(:'email');")
+  echo "Password provvisoria di $1, da cambiare al primo accesso: $nuova"
+}
+
+controlla() {
+  local problemi=0 indirizzo
+  indirizzo=$(valore INDIRIZZO)
+  bene() { printf '✓ %s\n' "$1"; }
+  male() { printf '✗ %s\n  → %s\n' "$1" "$2"; problemi=$((problemi + 1)); }
+  echo "Versione: $(versione)"
+
+  local servizio stato
+  for servizio in db auth rest realtime storage server web; do
+    stato=$(docker compose ps -a --format '{{.Health}}' "$servizio")
+    [[ "$stato" == healthy ]] || male "Servizio $servizio: ${stato:-fermo}" "docker compose logs --tail 50 $servizio"
+  done
+  if ((problemi)); then echo; errore "Finché i servizi non sono tutti attivi il resto non si può controllare."; fi
+  bene "I servizi sono attivi"
+
+  local previste applicate mancanti
+  previste=$(cd supabase/migrations && printf "%s\n" *.sql | cut -d_ -f1 | sort)
+  applicate=$(db -At -c 'select version from supabase_migrations.schema_migrations' | sort)
+  mancanti=$(comm -23 <(echo "$previste") <(echo "$applicate") | wc -l)
+  if ((mancanti > 0)); then male "Al database mancano $mancanti migration" "./bacheca avvia"
+  elif [[ "$previste" != "$applicate" ]]; then
+    male "Il database è di una versione più recente di questa" "./bacheca ripristina con il backup fatto prima dell'aggiornamento, oppure ./bacheca aggiorna"
+  else bene "Il database è aggiornato"; fi
+  if [[ "$(db -At -c 'select count(*) > 0 from scuola')" == t ]]; then
+    bene "Scuola: $(db -At -c "select nome from scuola")"
+  else male "La Scuola non è configurata: non entra nessuno" "SCUOLA_NOME in .env, poi ./bacheca avvia"; fi
+  if [[ "$(db -At -c 'select exists (select 1 from profili where referente)')" == t ]]; then bene "C'è almeno un Referente"
+  elif [[ "$(db -At -c 'select exists (select 1 from nomine_in_attesa)')" == t ]]; then bene "Il primo Referente è nominato: avrà il ruolo al primo accesso"
+  else male "Nessun Referente: la bacheca è in sola lettura" "./bacheca referente nome.cognome@scuola.it"; fi
+  if [[ "$(db -At -c "select count(*) from cron.job where jobname = 'account-inutilizzati' and active")" == 1 ]]; then bene "I lavori pianificati ci sono"
+  else male "Mancano i lavori pianificati" "./bacheca avvia"; fi
+
+  # Con un account che non esiste la risposta giusta è un rifiuto.
+  local risposta
+  risposta=$(docker compose exec -T web wget -S -O /dev/null --header "Content-Type: application/json" \
+    --post-data '{"email":"controllo@invalid","password":"controllo"}' "http://127.0.0.1:8080/auth/v1/token?grant_type=password" 2>&1 || true)
+  if [[ "$risposta" == *" 400 "* ]]; then bene "L'accesso risponde"
+  else male "L'accesso non risponde" "docker compose logs auth"; fi
+
+  if docker compose exec -T backup bash /backup.sh recente; then bene "C'è un backup degli ultimi 2 giorni in $(valore CARTELLA_BACKUP)"
+  else male "Nessun backup negli ultimi 2 giorni" "./bacheca backup, e docker compose logs backup"; fi
+
+  if ! command -v curl >/dev/null; then echo "- Non controllo $indirizzo: manca curl"
+  elif curl -fsS --max-time 15 -o /dev/null "$indirizzo/"; then bene "La bacheca risponde su $indirizzo"
+  else male "$indirizzo non risponde da questo server" "Controlla DNS, porte e certificato: docker compose logs web"; fi
+
+  echo
+  ((problemi == 0)) || errore "Problemi trovati: $problemi"
+  echo "Tutto a posto."
+}
+
+ripristina() {
+  local file=$1 immagine vecchio progetto risposta
+  [[ -f "$file" ]] || errore "Non trovo il file $file"
+  file=$(readlink -f "$file")
+  immagine=$(sed -n '/^  backup:/,/^  [a-z]*:$/s/^ *image: //p' compose.yml | head -n1)
+  if [[ -z "${BACKUP_PASSPHRASE:-}" ]]; then read -rsp "Passphrase del backup: " BACKUP_PASSPHRASE; echo; fi
+  export BACKUP_PASSPHRASE
+  strumento() {
+    docker run --rm -e BACKUP_PASSPHRASE -v "$PWD/docker/backup/backup.sh:/backup.sh:ro" \
+      -v "$file:/da-ripristinare:ro" --entrypoint bash "$immagine" /backup.sh "$1"
+  }
+  echo "Controllo il backup…"
+  strumento controlla || errore "Non ho cambiato niente."
+
+  progetto=${COMPOSE_PROJECT_NAME:-bacheca}
+  if [[ -f .env ]]; then progetto=$(valore COMPOSE_PROJECT_NAME); fi
+  echo "Il backup è integro. Il ripristino CANCELLA database e foto della bacheca \"$progetto\" su questo server"
+  echo "e li sostituisce con quelli del backup, insieme a .env. Ciò che è arrivato dopo il backup va perso."
+  read -rp "Scrivi RIPRISTINA per continuare: " risposta
+  [[ "$risposta" == RIPRISTINA ]] || errore "Annullato: non ho cambiato niente."
+
+  if [[ -f .env ]]; then
+    if [[ "$(docker compose ps --format '{{.Health}}' db 2>/dev/null)" == healthy ]]; then
+      echo "Prima salvo la situazione attuale…"
+      docker compose run --rm --no-deps backup adesso \
+        || { read -rp "Non riesco a salvarla. Scrivi CONTINUA per perderla: " risposta; [[ "$risposta" == CONTINUA ]] || errore "Annullato."; }
+    fi
+    docker compose down --remove-orphans
+    vecchio=".env.prima-del-ripristino-$(date +%Y%m%d%H%M%S)"
+    cp -p .env "$vecchio"
+    echo "La configurazione di prima è in $vecchio"
+  fi
+  (umask 077; strumento configurazione > .env.nuovo)
+  mv .env.nuovo .env
+  # Il nome del progetto resta quello di questo server: da lui dipendono i volumi.
+  scrivi COMPOSE_PROJECT_NAME "$progetto"
+  mkdir -p "$(valore CARTELLA_BACKUP)"
+  docker compose run --rm --no-deps -v "$file:/da-ripristinare:ro" ripristino
+  accendi
+  echo "Ripristinato: $(db -At -c "select (select count(*) from profili) || ' Membri, ' || (select count(*) from annunci) || ' Annunci, ' || (select count(*) from storage.objects) || ' foto'")"
+  echo "Ora riapplica le cancellazioni fatte dopo il backup: docs/runbook.md, sezione 5."
+}
+
+chiavi_federazione() {
+  [[ -z "$(valore FEDERAZIONE_CHIAVE_PRIVATA)" ]] || errore "La Scuola ha già una chiave privata in .env. Per sostituirla: docs/runbook.md, sezione 10."
+  local uscita
+  uscita=$(docker compose run --rm --no-deps -T server node --experimental-strip-types --disable-warning=ExperimentalWarning scripts/federazione/elenco.ts chiavi)
+  local privata pubblica
+  privata=$(awk '/^Chiave privata:/ { print $3 }' <<<"$uscita")
+  pubblica=$(awk '/^Chiave pubblica:/ { print $3 }' <<<"$uscita")
+  [[ -n "$privata" && -n "$pubblica" ]] || errore "Non riesco a creare le chiavi."
+  scrivi FEDERAZIONE_CHIAVE_PRIVATA "$privata"
+  echo "La chiave privata è in .env: copiala nel gestore delle password e non mandarla a nessuno."
+  echo "All'associazione manda: il nome della Scuola, $(valore INDIRIZZO) e la chiave pubblica"
+  echo "  $pubblica"
+}
+
+comando=${1:-}
+[[ $# -eq 0 ]] || shift
+case "$comando" in
+  installa) installa ;;
+  ripristina) [[ $# -eq 1 ]] || uso 1; docker_pronto; ripristina "$1" ;;
+  avvia | ferma | controlla | aggiorna | torna | backup | referente | password | sql | chiavi-federazione)
+    docker_pronto; installata
+    case "$comando" in
+      avvia) accendi; controlla ;;
+      ferma) docker compose down ;;
+      controlla) controlla ;;
+      aggiorna) [[ $# -le 1 ]] || uso 1; aggiorna "$@" ;;
+      torna) torna ;;
+      backup) docker compose exec -T backup bash /backup.sh adesso ;;
+      referente) [[ $# -eq 1 ]] || uso 1; referente "$1" ;;
+      password) [[ $# -eq 1 ]] || uso 1; password "$1" ;;
+      sql) if [[ -t 0 ]]; then docker compose exec db psql -X -U postgres -h 127.0.0.1; else db; fi ;;
+      chiavi-federazione) chiavi_federazione ;;
+    esac ;;
+  "" | aiuto | -h | --help) uso ;;
+  *) uso 1 ;;
+esac

@@ -1,0 +1,6 @@
+# HTTPS=automatico: Caddy ottiene e rinnova da solo il certificato per INDIRIZZO.
+import comune.caddy
+import interna
+{$INDIRIZZO} {
+	import bacheca
+}

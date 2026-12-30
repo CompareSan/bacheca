@@ -1,0 +1,11 @@
+# HTTPS=proxy: al certificato pensa un proxy che la Scuola ha già, e qui arriva HTTP.
+{
+	servers {
+		trusted_proxies static private_ranges
+	}
+}
+import comune.caddy
+import interna
+http://:80 {
+	import bacheca
+}

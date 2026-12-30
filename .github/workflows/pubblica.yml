@@ -1,0 +1,64 @@
+# Pubblicare una versione: su GitHub, Releases → Draft a new release → etichetta v1.2.3 → Publish release.
+# Le Scuole la ricevono con ./bacheca aggiorna solo quando tutti i passi qui sotto sono riusciti, e solo se
+# su GitHub è segnata come "latest". Una "pre-release" si prova con ./bacheca aggiorna 1.3.0-rc.1.
+name: Pubblica
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+concurrency: pubblica
+jobs:
+  verifica:
+    uses: ./.github/workflows/verifica.yml
+  pubblica:
+    needs: verifica
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: write # per allegare l'installatore Windows
+      packages: write
+    env:
+      ETICHETTA: ${{ github.event.release.tag_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Numero della versione
+        run: |
+          [[ "$ETICHETTA" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::L'etichetta deve essere come v1.2.3, non $ETICHETTA"; exit 1; }
+          echo "VERSIONE=${ETICHETTA#v}" >> "$GITHUB_ENV"
+          echo "PACCHETTO=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/bacheca" >> "$GITHUB_ENV"
+      - run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Una versione già pubblicata non si cambia
+        run: |
+          if docker manifest inspect "$PACCHETTO:$VERSIONE" >/dev/null 2>&1; then
+            echo "::error::La versione $VERSIONE esiste già: pubblicane una con un numero nuovo."; exit 1
+          fi
+      - uses: docker/setup-buildx-action@v3
+      - name: Costruisce e carica
+        run: |
+          # Il pacchetto per ultimo: se manca lui, la versione per le Scuole non esiste.
+          for t in web server pacchetto; do
+            nome="$PACCHETTO:$VERSIONE-$t"
+            [[ $t != pacchetto ]] || nome="$PACCHETTO:$VERSIONE-prova"
+            docker buildx build -f docker/Dockerfile --target "$t" --platform linux/amd64,linux/arm64 \
+              --build-arg "VERSIONE=$VERSIONE" --build-arg "PACCHETTO=$PACCHETTO" \
+              --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              --provenance=false -t "$nome" --push .
+          done
+      - name: La installa com'è stata caricata
+        run: tests/installazione.sh "$PACCHETTO" "$VERSIONE-prova"
+      - name: La rende disponibile alle Scuole
+        run: |
+          docker buildx imagetools create -t "$PACCHETTO:$VERSIONE" "$PACCHETTO:$VERSIONE-prova"
+          ultima=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name || true)
+          if [[ "$ultima" == "$ETICHETTA" ]]; then
+            docker buildx imagetools create -t "$PACCHETTO:latest" "$PACCHETTO:$VERSIONE"
+            echo "Le Scuole la ricevono con ./bacheca aggiorna." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Non è l'ultima: si installa solo con ./bacheca aggiorna $VERSIONE" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Allega l'installatore Windows
+        run: |
+          sed 's/\r$//; s/$/\r/' windows/Installa-Bacheca.cmd > Installa-Bacheca.cmd
+          gh release upload "$ETICHETTA" Installa-Bacheca.cmd --clobber
