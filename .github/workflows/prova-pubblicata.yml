@@ -1,0 +1,53 @@
+# Temporaneo: installa la versione pubblicata senza account, come una Scuola.
+name: Prova versione pubblicata
+on:
+  push:
+    branches: [claude/project-thread-td1bzz]
+permissions:
+  contents: read
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-24.04, ubuntu-24.04-arm] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: |
+          uname -m
+          docker logout ghcr.io
+          ! grep -q ghcr.io ~/.docker/config.json
+          tests/installazione.sh ghcr.io/comparesan/bacheca 1.0.0
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run: { shell: powershell }
+    steps:
+      - name: Rete interna
+        run: |
+          New-VMSwitch -Name prova -SwitchType Internal | Out-Null
+          New-NetIPAddress -IPAddress 192.168.77.1 -PrefixLength 24 -InterfaceAlias 'vEthernet (prova)' | Out-Null
+          New-NetNat -Name prova -InternalIPInterfaceAddressPrefix 192.168.77.0/24 | Out-Null
+          $disco = (Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Sort-Object FreeSpace -Descending)[0].DeviceID
+          "CARTELLA=$disco\Bacheca" | Add-Content $env:GITHUB_ENV
+          "BACHECA_SENZA_PAUSA=1" | Add-Content $env:GITHUB_ENV
+          New-Item -ItemType Directory "$disco\Bacheca\privato" | Out-Null
+          @{ ip = '192.168.77.50'; prefisso = 24; gateway = '192.168.77.1'; dns = @('8.8.8.8', '1.1.1.1') } | ConvertTo-Json | Set-Content -Encoding UTF8 "$disco\Bacheca\privato\impostazioni.json"
+          [IO.File]::WriteAllText("$pwd\risposte", "Liceo di Prova`nhttp://localhost`npreside@prova.invalid`n")
+      - name: Installa con il file scaricato da GitHub
+        run: |
+          curl.exe -fsSL -o Installa-Bacheca.cmd https://github.com/CompareSan/bacheca/releases/latest/download/Installa-Bacheca.cmd
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cmd /c "Installa-Bacheca.cmd -Cartella $env:CARTELLA -Commutatore prova -Risposte $pwd\risposte"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Controlla e Aggiorna
+        run: |
+          curl.exe -fsS --max-time 20 -H 'Host: localhost' http://192.168.77.50/ | Select-String '<title>'
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cmd /c "$env:CARTELLA\Controlla.cmd < nul" | Tee-Object -Variable uscita
+          if (-not ($uscita -match 'Tutto a posto')) { throw 'Controlla' }
+          cmd /c "$env:CARTELLA\Aggiorna.cmd < nul"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
